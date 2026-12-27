@@ -413,11 +413,12 @@ const RECENT_WAIT = 6000;
 // The most rows the popup asks for (the app's limit is mdm_ipc::RECENT_MAX).
 const RECENT_MAX = 200;
 
-const HOST_IDLE_MS = 120000;
+const HOST_IDLE_MS = 600000;
 let nativePort = null;
 // Resolvers of the port's questions, in the order asked: the helper answers each in turn.
 let hostWaiting = [];
 let hostIdleTimer = null;
+let hadRecentWatch = false;
 // The popup's ports, each with what it asks: {port, ask, sent: icon keys it has}.
 const recentPorts = new Set();
 let recentTimer = null;
@@ -756,8 +757,13 @@ async function recentRound() {
   } finally {
     recentBusy = false;
   }
-  if (recentPorts.size || (runningNow > 0 && !(await remoteTarget()))) watchRecent(false);
-  else closeHostPort();
+  if (recentPorts.size || (runningNow > 0 && !(await remoteTarget()))) {
+    hadRecentWatch = true;
+    watchRecent(false);
+  } else if (hadRecentWatch) {
+    hadRecentWatch = false;
+    closeHostPort();
+  }
 }
 
 // One of the popup's buttons on a download: here, or on the other MDM (what its remote control
@@ -3670,11 +3676,63 @@ function addressName(url) {
   }
 }
 
+function inferredLinkName(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return "";
+  }
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname;
+  if (
+    (host === "github.com" || host === "www.github.com") &&
+    /^\/[^/]+\/[^/]+\/(?:actions\/runs\/\d+|suites\/\d+|actions)\/artifacts\/\d+(?:\/download)?\/?$/i.test(path)
+  ) {
+    return "artifact.zip";
+  }
+  if (host === "codeload.github.com") {
+    if (/^\/[^/]+\/[^/]+\/(?:legacy\.)?zip\//i.test(path)) return "archive.zip";
+    if (/^\/[^/]+\/[^/]+\/(?:legacy\.)?tar\.gz\//i.test(path)) return "archive.tar.gz";
+  }
+  if (host === "sourceforge.net" || host === "www.sourceforge.net") {
+    const m = /^\/projects\/[^/]+\/files\/(?:.+\/)?([^/]+)\/download\/?$/i.exec(path);
+    if (m) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    }
+  }
+  const rcd = u.searchParams.get("response-content-disposition") || u.searchParams.get("rscd") || "";
+  if (rcd) {
+    const mStar = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(rcd);
+    if (mStar) {
+      try {
+        const decoded = decodeURIComponent(mStar[1].trim().replace(/^"|"$/g, ""));
+        if (decoded) return decoded;
+      } catch {
+        // Fall through to plain filename=.
+      }
+    }
+    const mPlain = /filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(rcd);
+    if (mPlain) return (mPlain[1] || mPlain[2] || "").trim();
+  }
+  for (const key of ["attname", "filename", "download_name", "fname", "file"]) {
+    const v = (u.searchParams.get(key) || "").trim();
+    if (v && !/[\\/]/.test(v) && /\.[a-z0-9]{1,12}$/i.test(v)) return v;
+  }
+  return "";
+}
+
 async function link(url, referrer, incognito, name) {
   // What the browser opens itself (a PDF, a song) is taken only when Options say so (`opened`,
   // "Also take files the browser would open"), as in the other browsers.
   const r = await currentRules();
-  const filename = name || addressName(url);
+  const ownName = name || addressName(url);
+  const inferred = !name && !extensionOf(ownName) ? inferredLinkName(url) : "";
+  const filename = inferred || ownName;
   const type = extensionOf(filename).toUpperCase();
   if (r && r.opened === false && OPENED[type]) return { taken: false };
   const item = { url, referrer, page: referrer, incognito, ...(filename ? { filename } : {}) };
@@ -3761,6 +3819,7 @@ async function closeLeftTab(urls) {
 // The browser's download, gone without a trace once the app has it.
 async function drop(item) {
   const id = item.id;
+  closeLeftTab([firstUrl(item), item.url, item.finalUrl].filter(Boolean)).catch(() => {});
   try {
     await ext.downloads.cancel(id);
   } catch {
@@ -3773,7 +3832,6 @@ async function drop(item) {
     // Gone already.
   }
   ext.downloads.erase({ id }).catch(() => {});
-  closeLeftTab([firstUrl(item), item.url, item.finalUrl].filter(Boolean)).catch(() => {});
 }
 
 // A download left to the browser keeps the name it has, or the one another extension gives it

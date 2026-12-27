@@ -7955,6 +7955,9 @@ for (const here of [true, false]) {
   assert.ok(!t.click("https://x.test/f/page.html").e.defaultPrevented, "Chromium leaves unlisted types alone");
   assert.ok(!t.click("https://github.com/org/repo/blob/main/a.zip").e.defaultPrevented, "Chromium skips GitHub blob viewer pages");
   assert.ok(t.click("https://github.com/org/repo/releases/download/v1/a.zip").e.defaultPrevented, "Chromium holds GitHub release downloads");
+  assert.ok(t.click("https://github.com/org/repo/actions/runs/52053746520/artifacts/17953965738").e.defaultPrevented, "Chromium holds GitHub Actions artifact links");
+  assert.ok(t.click("https://github.com/org/repo/suites/99/artifacts/123").e.defaultPrevented, "Chromium holds GitHub suite artifact links");
+  assert.ok(t.click("https://cdn.example.test/dl?id=1&response-content-disposition=attachment%3B%20filename%3Dapp.zip").e.defaultPrevented, "Chromium holds query response-content-disposition downloads");
   assert.ok(!t.click("https://x.test/f/a.zip", { ctrlKey: true }).e.defaultPrevented, "Chromium leaves Ctrl+click alone");
   assert.ok(!t.click("https://x.test/f/a.zip", {}, undefined, (ev) => ev.preventDefault()).e.defaultPrevented || t.sent.at(-1)?.type !== "link", "Chromium respects page preventDefault");
   t = await run({ safari: false, firefox: false, taken: false });

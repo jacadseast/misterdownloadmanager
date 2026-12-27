@@ -317,7 +317,61 @@
     return false;
   };
 
-  // The file type a link leads to: its `download` name's, else its path's last name's.
+  // Well-known extensionless direct-download URLs (GitHub Actions artifacts, SourceForge
+  // /download, query-parameter filenames such as response-content-disposition / filename).
+  // Only consulted when neither the `download` attribute nor the URL path carries an extension.
+  const inferredNameOf = (href) => {
+    let u;
+    try {
+      u = new URL(href);
+    } catch {
+      return "";
+    }
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname;
+    if (
+      (host === "github.com" || host === "www.github.com") &&
+      /^\/[^/]+\/[^/]+\/(?:actions\/runs\/\d+|suites\/\d+|actions)\/artifacts\/\d+(?:\/download)?\/?$/i.test(path)
+    ) {
+      return "artifact.zip";
+    }
+    if (host === "codeload.github.com") {
+      if (/^\/[^/]+\/[^/]+\/(?:legacy\.)?zip\//i.test(path)) return "archive.zip";
+      if (/^\/[^/]+\/[^/]+\/(?:legacy\.)?tar\.gz\//i.test(path)) return "archive.tar.gz";
+    }
+    if (host === "sourceforge.net" || host === "www.sourceforge.net") {
+      const m = /^\/projects\/[^/]+\/files\/(?:.+\/)?([^/]+)\/download\/?$/i.exec(path);
+      if (m) {
+        try {
+          return decodeURIComponent(m[1]);
+        } catch {
+          return m[1];
+        }
+      }
+    }
+    const rcd = u.searchParams.get("response-content-disposition") || u.searchParams.get("rscd") || "";
+    if (rcd) {
+      const mStar = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(rcd);
+      if (mStar) {
+        try {
+          const decoded = decodeURIComponent(mStar[1].trim().replace(/^"|"$/g, ""));
+          if (decoded) return decoded;
+        } catch {
+          // Fall through to plain filename=.
+        }
+      }
+      const mPlain = /filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(rcd);
+      if (mPlain) return (mPlain[1] || mPlain[2] || "").trim();
+    }
+    for (const key of ["attname", "filename", "download_name", "fname", "file"]) {
+      const v = (u.searchParams.get(key) || "").trim();
+      if (v && !/[\\/]/.test(v) && /\.[a-z0-9]{1,12}$/i.test(v)) return v;
+    }
+    return "";
+  };
+
+  // The file type a link leads to: its `download` name's, else its path's last name's,
+  // else (on Chromium) well-known extensionless download endpoints.
   const typeOf = (a) => {
     let name = a.getAttribute("download") || "";
     if (!name) {
@@ -335,7 +389,13 @@
     }
     const base = name.split(/[\\/]/).pop() || "";
     const dot = base.lastIndexOf(".");
-    return dot > 0 ? base.slice(dot + 1) : "";
+    if (dot > 0) return base.slice(dot + 1);
+    if (CHROMIUM && !a.getAttribute("download")) {
+      const inferred = inferredNameOf(a.href).split(/[\\/]/).pop() || "";
+      const idot = inferred.lastIndexOf(".");
+      if (idot > 0) return inferred.slice(idot + 1);
+    }
+    return "";
   };
 
   const hold = (e, a) => {
