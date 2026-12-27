@@ -92,100 +92,17 @@ async function stamped(message) {
   return JSON.parse(JSON.stringify(sent, (_, v) => (typeof v === "string" ? v.replace(/\p{Surrogate}/gu, "") : v)));
 }
 
-// Persistent native port for commands and downloads: avoids spawning a fresh nmhost process on
-// every click (crates/nmhost serves messages in a loop on stdin/stdout). Separate from
-// `nativePort` (popup's `recent` polling) so polling never queues ahead of a download. Falls
-// back to `sendNativeMessage` when `connectNative` isn't available or drops.
-const CMD_IDLE_MS = 120000;
-let cmdPort = null;
-let cmdWaiting = [];
-let cmdIdleTimer = null;
-
-function closeCmdPort() {
-  if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
-  cmdIdleTimer = null;
-  const port = cmdPort;
-  cmdPort = null;
-  for (const r of cmdWaiting.splice(0)) r({ dropped: true });
-  try {
-    if (port) port.disconnect();
-  } catch {
-    // Already gone.
-  }
-}
-
-function bumpCmdIdle() {
-  if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
-  cmdIdleTimer = setTimeout(() => {
-    if (!cmdWaiting.length) closeCmdPort();
-  }, CMD_IDLE_MS);
-  if (cmdIdleTimer && typeof cmdIdleTimer.unref === "function") cmdIdleTimer.unref();
-}
-
-function nativeOnPort(sent, ms) {
-  if (SAFARI || !ext.runtime.connectNative) return Promise.resolve({ dropped: true });
-  return new Promise((resolve) => {
-    if (!cmdPort) {
-      try {
-        cmdPort = ext.runtime.connectNative(HOST);
-      } catch (e) {
-        resolve({ dropped: true, error: e });
-        return;
-      }
-      const port = cmdPort;
-      port.onMessage.addListener((reply) => {
-        const next = cmdWaiting.shift();
-        if (!cmdWaiting.length) bumpCmdIdle();
-        if (next) next({ ok: true, reply: reply || {} });
-      });
-      port.onDisconnect.addListener(() => {
-        const e = ext.runtime.lastError || port.error;
-        if (cmdPort === port) {
-          cmdPort = null;
-          if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
-          cmdIdleTimer = null;
-        }
-        for (const r of cmdWaiting.splice(0)) r({ dropped: true, error: e });
-      });
-    }
-    if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
-    cmdIdleTimer = null;
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      const i = cmdWaiting.indexOf(finish);
-      if (i >= 0) cmdWaiting.splice(i, 1);
-      closeCmdPort();
-      resolve({ timeout: true });
-    }, ms);
-    const finish = (outcome) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(outcome);
-    };
-    cmdWaiting.push(finish);
-    try {
-      cmdPort.postMessage(sent);
-    } catch (e) {
-      const i = cmdWaiting.indexOf(finish);
-      if (i >= 0) cmdWaiting.splice(i, 1);
-      closeCmdPort();
-      finish({ dropped: true, error: e });
-    }
-  });
-}
-
 // A message to this computer's MDM, through its host: only ever this computer's, whatever "Send
 // downloads to" says (a download for another MDM goes through `download`). Every message says
 // which browser and extension version it comes from (the app keeps each browser's status, and
 // the rules depend on the browser). Never throws: failures come back as `{ok: false, why}`.
+// Reuses the shared persistent native port (`hostPortSend`) to avoid cold-spawning nmhost on
+// every click, falling back transparently to `sendNativeMessage` when unavailable or dropped.
 async function native(message, ms = HOST_WAIT) {
   const sent = await stamped(message);
   try {
     let reply;
-    const viaPort = await nativeOnPort(sent, ms);
+    const viaPort = await hostPortSend(sent, ms);
     if (viaPort.ok) reply = viaPort.reply;
     else if (viaPort.timeout) throw new Error("no answer");
     else reply = (await withTimeout(ext.runtime.sendNativeMessage(HOST, sent), ms)) || {};
@@ -496,9 +413,11 @@ const RECENT_WAIT = 6000;
 // The most rows the popup asks for (the app's limit is mdm_ipc::RECENT_MAX).
 const RECENT_MAX = 200;
 
+const HOST_IDLE_MS = 120000;
 let nativePort = null;
 // Resolvers of the port's questions, in the order asked: the helper answers each in turn.
 let hostWaiting = [];
+let hostIdleTimer = null;
 // The popup's ports, each with what it asks: {port, ask, sent: icon keys it has}.
 const recentPorts = new Set();
 let recentTimer = null;
@@ -509,30 +428,45 @@ let iconPx = 0;
 // Downloads running in this computer's MDM, as last heard (the toolbar button's count).
 let runningNow = 0;
 
-// One question to the helper through the native port, opened when needed; never throws.
-function hostAsk(message) {
-  if (SAFARI || !ext.runtime.connectNative) return nativeQuietly(message);
-  return new Promise(async (resolve) => {
+function bumpHostIdle() {
+  if (hostIdleTimer) clearTimeout(hostIdleTimer);
+  hostIdleTimer = setTimeout(() => {
+    if (!hostWaiting.length && !recentPorts.size && runningNow === 0) closeHostPort();
+  }, HOST_IDLE_MS);
+  if (hostIdleTimer && typeof hostIdleTimer.unref === "function") hostIdleTimer.unref();
+}
+
+// One stamped message to the helper through the shared persistent native port.
+// Resolves to `{ok: true, reply}`, `{timeout: true}`, or `{dropped: true, error}`.
+function hostPortSend(sent, ms) {
+  if (SAFARI || !ext.runtime.connectNative) return Promise.resolve({ dropped: true });
+  return new Promise((resolve) => {
     if (!nativePort) {
       try {
         nativePort = ext.runtime.connectNative(HOST);
       } catch (e) {
-        resolve({ ok: false, why: hostProblem(e), error: browserWords(e) });
+        resolve({ dropped: true, error: e });
         return;
       }
       const port = nativePort;
       port.onMessage.addListener((reply) => {
         const next = hostWaiting.shift();
-        if (next) next(reply || {});
+        if (!hostWaiting.length) bumpHostIdle();
+        if (next) next({ ok: true, reply: reply || {} });
       });
       port.onDisconnect.addListener(() => {
         const e = ext.runtime.lastError || port.error;
-        if (nativePort === port) nativePort = null;
-        const why = e ? hostProblem(e) : "not-running";
-        for (const r of hostWaiting.splice(0)) r({ ok: false, why, error: browserWords(e) });
+        if (nativePort === port) {
+          nativePort = null;
+          if (hostIdleTimer) clearTimeout(hostIdleTimer);
+          hostIdleTimer = null;
+        }
+        for (const r of hostWaiting.splice(0)) r({ dropped: true, error: e });
         if (awakeWanted && !e) holdAwake();
       });
     }
+    if (hostIdleTimer) clearTimeout(hostIdleTimer);
+    hostIdleTimer = null;
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
@@ -541,21 +475,34 @@ function hostAsk(message) {
       const i = hostWaiting.indexOf(finish);
       if (i >= 0) hostWaiting.splice(i, 1);
       closeHostPort();
-      resolve({ ok: false, why: "not-running" });
-    }, RECENT_WAIT);
-    const finish = (reply) => {
+      resolve({ timeout: true });
+    }, ms);
+    const finish = (outcome) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve(reply);
+      resolve(outcome);
     };
     hostWaiting.push(finish);
     try {
-      nativePort.postMessage(await stamped(message));
+      nativePort.postMessage(sent);
     } catch (e) {
-      finish({ ok: false, why: hostProblem(e), error: browserWords(e) });
+      const i = hostWaiting.indexOf(finish);
+      if (i >= 0) hostWaiting.splice(i, 1);
+      closeHostPort();
+      finish({ dropped: true, error: e });
     }
   });
+}
+
+// One question to the helper through the native port, opened when needed; never throws.
+async function hostAsk(message) {
+  if (SAFARI || !ext.runtime.connectNative) return nativeQuietly(message);
+  const outcome = await hostPortSend(await stamped(message), RECENT_WAIT);
+  if (outcome.ok) return outcome.reply;
+  if (outcome.timeout) return { ok: false, why: "not-running" };
+  const e = outcome.error;
+  return { ok: false, why: e ? hostProblem(e) : "not-running", error: browserWords(e) };
 }
 
 // One message to the helper, by itself (Safari), with nothing noted of the browser's status: the
@@ -570,9 +517,11 @@ async function nativeQuietly(message) {
 }
 
 function closeHostPort() {
+  if (hostIdleTimer) clearTimeout(hostIdleTimer);
+  hostIdleTimer = null;
   const port = nativePort;
   nativePort = null;
-  for (const r of hostWaiting.splice(0)) r({ ok: false, why: "not-running" });
+  for (const r of hostWaiting.splice(0)) r({ dropped: true });
   try {
     if (port) port.disconnect();
   } catch {
