@@ -92,6 +92,91 @@ async function stamped(message) {
   return JSON.parse(JSON.stringify(sent, (_, v) => (typeof v === "string" ? v.replace(/\p{Surrogate}/gu, "") : v)));
 }
 
+// Persistent native port for commands and downloads: avoids spawning a fresh nmhost process on
+// every click (crates/nmhost serves messages in a loop on stdin/stdout). Separate from
+// `nativePort` (popup's `recent` polling) so polling never queues ahead of a download. Falls
+// back to `sendNativeMessage` when `connectNative` isn't available or drops.
+const CMD_IDLE_MS = 120000;
+let cmdPort = null;
+let cmdWaiting = [];
+let cmdIdleTimer = null;
+
+function closeCmdPort() {
+  if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
+  cmdIdleTimer = null;
+  const port = cmdPort;
+  cmdPort = null;
+  for (const r of cmdWaiting.splice(0)) r({ dropped: true });
+  try {
+    if (port) port.disconnect();
+  } catch {
+    // Already gone.
+  }
+}
+
+function bumpCmdIdle() {
+  if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
+  cmdIdleTimer = setTimeout(() => {
+    if (!cmdWaiting.length) closeCmdPort();
+  }, CMD_IDLE_MS);
+  if (cmdIdleTimer && typeof cmdIdleTimer.unref === "function") cmdIdleTimer.unref();
+}
+
+function nativeOnPort(sent, ms) {
+  if (SAFARI || !ext.runtime.connectNative) return Promise.resolve({ dropped: true });
+  return new Promise((resolve) => {
+    if (!cmdPort) {
+      try {
+        cmdPort = ext.runtime.connectNative(HOST);
+      } catch (e) {
+        resolve({ dropped: true, error: e });
+        return;
+      }
+      const port = cmdPort;
+      port.onMessage.addListener((reply) => {
+        const next = cmdWaiting.shift();
+        if (!cmdWaiting.length) bumpCmdIdle();
+        if (next) next({ ok: true, reply: reply || {} });
+      });
+      port.onDisconnect.addListener(() => {
+        const e = ext.runtime.lastError || port.error;
+        if (cmdPort === port) {
+          cmdPort = null;
+          if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
+          cmdIdleTimer = null;
+        }
+        for (const r of cmdWaiting.splice(0)) r({ dropped: true, error: e });
+      });
+    }
+    if (cmdIdleTimer) clearTimeout(cmdIdleTimer);
+    cmdIdleTimer = null;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      const i = cmdWaiting.indexOf(finish);
+      if (i >= 0) cmdWaiting.splice(i, 1);
+      closeCmdPort();
+      resolve({ timeout: true });
+    }, ms);
+    const finish = (outcome) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    cmdWaiting.push(finish);
+    try {
+      cmdPort.postMessage(sent);
+    } catch (e) {
+      const i = cmdWaiting.indexOf(finish);
+      if (i >= 0) cmdWaiting.splice(i, 1);
+      closeCmdPort();
+      finish({ dropped: true, error: e });
+    }
+  });
+}
+
 // A message to this computer's MDM, through its host: only ever this computer's, whatever "Send
 // downloads to" says (a download for another MDM goes through `download`). Every message says
 // which browser and extension version it comes from (the app keeps each browser's status, and
@@ -99,7 +184,11 @@ async function stamped(message) {
 async function native(message, ms = HOST_WAIT) {
   const sent = await stamped(message);
   try {
-    const reply = (await withTimeout(ext.runtime.sendNativeMessage(HOST, sent), ms)) || {};
+    let reply;
+    const viaPort = await nativeOnPort(sent, ms);
+    if (viaPort.ok) reply = viaPort.reply;
+    else if (viaPort.timeout) throw new Error("no answer");
+    else reply = (await withTimeout(ext.runtime.sendNativeMessage(HOST, sent), ms)) || {};
     if (reply.version) {
       await noteStatus(older(reply.version, RELEASED) ? "update-app" : null, reply.version);
       // The answer to `rules` also says whether the app looks videos up for the button.
@@ -3028,8 +3117,13 @@ async function fileCookies(urls, ctx, pages) {
   const sites = pages.filter((p) => typeof p === "string" && /^https?:\/\//i.test(p));
   const seen = new Set();
   const cookieJar = [];
-  for (const url of asked) {
-    const listed = [...(await cookiesFor(url, ctx)), ...(await partitionedFor(url, ctx, [...sites, url]))];
+  const perHost = await Promise.all(
+    asked.map(async (url) => {
+      const [plain, part] = await Promise.all([cookiesFor(url, ctx), partitionedFor(url, ctx, [...sites, url])]);
+      return { url, plain, listed: [...plain, ...part] };
+    }),
+  );
+  for (const { url, listed } of perHost) {
     // And what the browser sent this very address, which no store may list.
     const found = [...listed, ...sentCookies(url, new Set(listed.map((c) => c.name)))];
     for (const c of found) {
@@ -3039,7 +3133,8 @@ async function fileCookies(urls, ctx, pages) {
       cookieJar.push(jarCookie(c));
     }
   }
-  const cookies = web.length ? await cookieHeader(web[0], ctx) : "";
+  const firstPlain = perHost.length && perHost[0].url === web[0] ? perHost[0].plain : null;
+  const cookies = web.length ? (firstPlain ? header(firstPlain) : await cookieHeader(web[0], ctx)) : "";
   return cookieJar.length ? { cookies, cookieJar } : { cookies };
 }
 
@@ -3452,13 +3547,17 @@ async function pageOf(item, urls) {
 // rules (file types, excluded sites) don't apply; the host checks them for everything else.
 // `page`: the web page it was started from (`pageOf`).
 async function handOff(d) {
+  const [cookieFields, proxyFields] = await Promise.all([
+    fileCookies([d.url, ...(d.hops || []), d.finalUrl], d, [d.page, d.referrer]),
+    browserProxy(d.finalUrl || d.url, d.incognito),
+  ]);
   const message = {
     url: d.url,
     finalUrl: d.finalUrl && d.finalUrl !== d.url ? d.finalUrl : "",
     referrer: d.referrer || "",
     ...(d.page && /^https?:\/\//i.test(d.page) && d.page.length <= URL_MAX ? { pageUrl: d.page } : {}),
     // Its address's cookies, and every host's its download went through (#1540).
-    ...(await fileCookies([d.url, ...(d.hops || []), d.finalUrl], d, [d.page, d.referrer])),
+    ...cookieFields,
     filename: d.filename || "",
     // The browser's name is only its address's guess (#948, `addressNamed`): the host checks
     // Options' file types by it, and MDM names the file from the server's own answer.
@@ -3471,7 +3570,7 @@ async function handOff(d) {
     // A page's media from the popup's list (#800): its page's title, for a name the address lacks.
     ...(d.title ? { title: d.title } : {}),
     // Through the browser's proxy too (#42): the one its own request for the file took.
-    ...(await browserProxy(d.finalUrl || d.url, d.incognito)),
+    ...proxyFields,
   };
   return download("file", message);
 }
@@ -3635,7 +3734,9 @@ async function link(url, referrer, incognito, name) {
     leftAlone(c, item, url);
     return { taken: false };
   }
-  return { taken: await offer(item, url, c.name).catch(() => false) };
+  // When no explicit `download` attribute was present, mark the URL-derived name as guessed so
+  // MDM opens Download File Info immediately and probes real filename & size in the background.
+  return { taken: await offer(item, url, c.name, !name).catch(() => false) };
 }
 
 // Does the app take a plain click on a magnet link (#2025)? Only Torrent settings' "Open magnet

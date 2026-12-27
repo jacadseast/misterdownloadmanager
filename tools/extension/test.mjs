@@ -7940,11 +7940,27 @@ for (const here of [true, false]) {
   await t.settle();
   assert.ok(a.clicks === 1 && a.again.metaKey === true && a.again.bubbles, "Cmd kept");
   assert.equal(t.sent.filter((m) => m.type === "link").length, 2, "the clicks let through are not held");
-  // Capture off in Options, or another browser: nothing held.
+  // Capture off in Options, or Firefox (which intercepts in blocking onHeadersReceived): nothing held.
   t = await run({ safari: true, taken: true, capture: false });
   assert.ok(!t.click("https://x.test/f/a.zip").e.defaultPrevented);
-  t = await run({ safari: false, taken: true });
-  assert.ok(!t.click("https://x.test/f/a.zip").e.defaultPrevented, "Chrome and Firefox take it from the downloads API");
+  t = await run({ safari: false, firefox: true, taken: true });
+  assert.ok(!t.click("https://x.test/f/a.zip").e.defaultPrevented, "Firefox takes it from blocking response headers");
+  // Chromium proactively holds plain clicks on direct file links to avoid blank tabs and header waits,
+  // while leaving modifiers, page-handled clicks, HTML viewers, and excluded/paused states alone.
+  t = await run({ safari: false, firefox: false, taken: true });
+  ({ a, e } = t.click("https://x.test/f/a.zip"));
+  await t.settle();
+  assert.ok(e.defaultPrevented && a.clicks === 0, "Chromium holds a plain click on a listed file type");
+  assert.deepEqual(t.sent.at(-1), { type: "link", url: "https://x.test/f/a.zip" });
+  assert.ok(!t.click("https://x.test/f/page.html").e.defaultPrevented, "Chromium leaves unlisted types alone");
+  assert.ok(!t.click("https://github.com/org/repo/blob/main/a.zip").e.defaultPrevented, "Chromium skips GitHub blob viewer pages");
+  assert.ok(t.click("https://github.com/org/repo/releases/download/v1/a.zip").e.defaultPrevented, "Chromium holds GitHub release downloads");
+  assert.ok(!t.click("https://x.test/f/a.zip", { ctrlKey: true }).e.defaultPrevented, "Chromium leaves Ctrl+click alone");
+  assert.ok(!t.click("https://x.test/f/a.zip", {}, undefined, (ev) => ev.preventDefault()).e.defaultPrevented || t.sent.at(-1)?.type !== "link", "Chromium respects page preventDefault");
+  t = await run({ safari: false, firefox: false, taken: false });
+  ({ a, e } = t.click("https://x.test/f/a.zip"));
+  await t.settle();
+  assert.ok(e.defaultPrevented && a.clicks === 1, "Chromium replays click when MDM declines");
   // #332, #1494: Alt (Option on a Mac) on a link, in every browser. Chromium would save the link
   // without opening it at the click (a bot check's page, "Just a moment...", saved instead of
   // run), Firefox does nothing with it (or saves it, with browser.altClickSave): the browser's
@@ -7975,12 +7991,21 @@ for (const here of [true, false]) {
       assert.ok(!e.defaultPrevented && a.clicks === 0, `${who}: ${JSON.stringify(keys)}`);
       assert.deepEqual(t.sent.at(-1), { type: "bypass", url: "https://x.test/go?f=c" });
     }
-    // Without Alt the click is the browser's own, and said to be a plain one.
+    // Without Alt the click is said to be a plain one; Chromium also holds direct file links.
     const said = t.sent.length;
     ({ a, e } = t.click("https://x.test/f/a.zip"));
     await t.settle();
-    assert.ok(!e.defaultPrevented && a.clicks === 0, `${who}: a plain click`);
-    assert.deepEqual(t.sent.slice(said), [{ type: "plain-click", url: "https://x.test/f/a.zip" }], `${who}: said once, as plain`);
+    if (firefox) {
+      assert.ok(!e.defaultPrevented && a.clicks === 0, `${who}: a plain click`);
+      assert.deepEqual(t.sent.slice(said), [{ type: "plain-click", url: "https://x.test/f/a.zip" }], `${who}: said once, as plain`);
+    } else {
+      assert.ok(e.defaultPrevented && a.clicks === 0, `${who}: a plain click on a file link is held`);
+      assert.deepEqual(
+        t.sent.slice(said),
+        [{ type: "plain-click", url: "https://x.test/f/a.zip" }, { type: "link", url: "https://x.test/f/a.zip" }],
+        `${who}: said as plain and offered`,
+      );
+    }
   }
   ok("Safari: page.js holds a click on a listed file type, never Alt or other types; #332, #1494: Alt said at the press, the link followed in every browser");
 
@@ -7999,7 +8024,7 @@ for (const here of [true, false]) {
     assert.ok(e.defaultPrevented && a.clicks === 1, "a web component's link: followed");
     t.sent.length = 0;
     t.click(url, { component: true });
-    assert.deepEqual(t.sent, [{ type: "plain-click", url }], "a web component's link: a plain click");
+    assert.deepEqual(t.sent, [{ type: "plain-click", url }, { type: "link", url }], "a web component's link: a plain click, held on Chromium");
     t.sent.length = 0;
     const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
     assert.ok(t.click(magnet, { component: true }).e.defaultPrevented, "a web component's magnet link");
@@ -8088,8 +8113,12 @@ for (const here of [true, false]) {
   const afterHeld = t.sent.length;
   ({ a, e } = t.click("https://x.test/next.zip"));
   await t.settle();
-  assert.ok(!e.defaultPrevented, "the next click is the browser's own");
-  assert.deepEqual(t.sent.slice(afterHeld), [{ type: "plain-click", url: "https://x.test/next.zip" }], "a lost keyup does not bypass the next click");
+  assert.ok(e.defaultPrevented, "Chromium holds the next direct file click");
+  assert.deepEqual(
+    t.sent.slice(afterHeld),
+    [{ type: "plain-click", url: "https://x.test/next.zip" }, { type: "link", url: "https://x.test/next.zip" }],
+    "a lost keyup does not bypass the next click",
+  );
   // Also when the page stops the click before it reaches the window again.
   t.keyDown("Delete");
   t.click("https://x.test/stopped.zip", {}, undefined, () => false);
@@ -8097,7 +8126,11 @@ for (const here of [true, false]) {
   const afterStopped = t.sent.length;
   t.click("https://x.test/after-stopped.zip");
   await t.settle();
-  assert.deepEqual(t.sent.slice(afterStopped), [{ type: "plain-click", url: "https://x.test/after-stopped.zip" }], "a click the page stopped ends the press too");
+  assert.deepEqual(
+    t.sent.slice(afterStopped),
+    [{ type: "plain-click", url: "https://x.test/after-stopped.zip" }, { type: "link", url: "https://x.test/after-stopped.zip" }],
+    "a click the page stopped ends the press too",
+  );
   ok("Delete: a trusted click ends the press, so a lost keyup cannot bypass every later click");
 
   // A rules refresh reaching the page while Delete is held must not clear it (the keydown that
@@ -8147,7 +8180,7 @@ for (const here of [true, false]) {
     ({ a, e } = t.click("https://x.test/c.zip", { deleteKey: true }));
     await t.settle();
     assert.ok(
-      !e.defaultPrevented && a.clicks === 0 && t.sent.filter((m) => m.type === "bypass" && m.url === "https://x.test/c.zip").length === bypassForC,
+      e.defaultPrevented && a.clicks === 0 && t.sent.filter((m) => m.type === "bypass" && m.url === "https://x.test/c.zip").length === bypassForC,
       "Delete+click C does not bypass",
     );
     // Returning by focus (no key press) asks too.

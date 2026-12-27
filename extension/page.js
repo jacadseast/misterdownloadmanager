@@ -21,6 +21,12 @@
   if (prev && typeof prev.stop === "function") prev.stop();
   const ext = globalThis.browser ?? globalThis.chrome;
   const SAFARI = Boolean(ext.runtime.getManifest?.().browser_specific_settings?.safari);
+  const FIREFOX = !SAFARI && /^moz-extension:/i.test(ext.runtime.getURL?.("") || "");
+  const CHROMIUM = !SAFARI && !FIREFOX;
+  const OPENED_TYPES = new Set([
+    "PDF", "MP3", "MP4", "M4A", "M4V", "OGG", "OGV", "WAV", "AAC",
+    "MOV", "TIF", "TIFF", "WMA", "WMV", "AVI", "MKV", "WEBM", "FLAC", "OPUS",
+  ]);
 
   // Developer tracing, off by default: set `mdmDebug` in extension storage to true. A trace never
   // holds an address (background.js says why).
@@ -45,6 +51,10 @@
   // The app's Torrent settings leave .torrent files to the browser (#1058).
   let noTorrents = false;
   let takesMagnets = false;
+  let takesOpened = true;
+  let excludedSites = [];
+  let paused = false;
+  let disconnected = false;
   // The key held while clicking a link to leave its download to the browser (Options → General
   // → Keys: Alt, Ctrl, Shift or Delete/Del; Alt for an older background or none). Mouse events
   // carry the modifiers, but not Delete: this hears Delete on the keys themselves.
@@ -185,6 +195,10 @@
     // When the key is no longer Delete, the held flag isn't used; a trusted click ends it too.
     if (bypassMod) deleteHeld = false;
     noTorrents = Boolean(rules && rules.torrents === false);
+    takesOpened = !(rules && rules.opened === false);
+    excludedSites = String((rules && rules.excludedSites) || "")
+      .split(/\s+/)
+      .filter(Boolean);
     // Only the switch that opens magnet links with MDM (`magnets`, #1958); rules stored before
     // it follow `torrents`, as background.js takesMagnets does.
     takesMagnets = Boolean(
@@ -217,9 +231,14 @@
       if (reply && reply.rules) learn(reply.rules);
     });
   };
+  const learnStatus = (st) => {
+    disconnected = Boolean(st && st.why && st.why !== "update-app");
+  };
   const onStorage = (changes, area) => {
     if (area !== "local") return;
     if (changes.mdmDebug) mdmDebug = Boolean(changes.mdmDebug.newValue);
+    if (changes.paused) paused = Boolean(changes.paused.newValue);
+    if (changes.status) learnStatus(changes.status.newValue);
     if (changes.rules) {
       const old = changes.rules.oldValue || {};
       const next = changes.rules.newValue || {};
@@ -227,7 +246,16 @@
       learn(next);
     }
   };
-  ext.storage.local.get({ rules: null }).then((v) => learn(v.rules), () => {});
+  ext.storage.local.get({ rules: null, paused: false, status: null }).then((v) => {
+    paused = Boolean(v && v.paused);
+    learnStatus(v && v.status);
+    learn(v && v.rules);
+    if (CHROMIUM && !(v && v.rules)) {
+      tell({ type: "rules" }).then((reply) => {
+        if (reply && reply.rules) learn(reply.rules);
+      });
+    }
+  }, () => {});
   ext.storage.onChanged.addListener(onStorage);
   if (SAFARI) {
     // Safari's background script sees no downloads, so nothing else would ask the app for
@@ -237,6 +265,57 @@
       if (reply && reply.rules) learn(reply.rules);
     });
   }
+
+  const hostExcluded = (host) => {
+    if (!host || !excludedSites.length) return false;
+    const h = String(host).toLowerCase().replace(/\.+$/, "");
+    return excludedSites.some((raw) => {
+      const p = raw.trim().toLowerCase().replace(/^[^/]*:\/\//, "").split("/")[0].replace(/\.+$/, "");
+      if (!p) return false;
+      const match = (pat) => {
+        const re = new RegExp("^" + pat.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
+        return re.test(h);
+      };
+      if (p.startsWith("*.")) return match(p) || match(p.slice(2));
+      return match(p) || (!p.includes("*") && match(`*.${p}`));
+    });
+  };
+  const siteExcluded = (href) => {
+    if (!excludedSites.length) return false;
+    try {
+      if (hostExcluded(new URL(href).hostname)) return true;
+    } catch {
+      return false;
+    }
+    try {
+      const loc = globalThis.location;
+      if (loc && loc.hostname && hostExcluded(loc.hostname)) return true;
+    } catch {
+      // No page location in test contexts.
+    }
+    return false;
+  };
+  // Skip same-page fragment anchors and source-code HTML viewer pages whose path ends in a file
+  // extension (e.g. github.com/owner/repo/blob/main/file.zip).
+  const isWebViewer = (href) => {
+    try {
+      const u = new URL(href);
+      const loc = globalThis.location;
+      if (loc && loc.origin === u.origin && loc.pathname === u.pathname && loc.search === u.search && u.hash) {
+        return true;
+      }
+      const h = u.hostname.toLowerCase();
+      if (
+        (h === "github.com" || h === "gitlab.com" || h === "codeberg.org") &&
+        /^\/[^/]+\/[^/]+\/(?:blob|tree|commits|blame|edit)\//i.test(u.pathname)
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
 
   // The file type a link leads to: its `download` name's, else its path's last name's.
   const typeOf = (a) => {
@@ -335,18 +414,41 @@
       sayBypass(e, a.href).then(() => a.click());
       return;
     }
-    if (!takesMagnets || MODIFIERS.some((m) => e[m])) return;
-    const a = magnetOf(e);
-    if (!a) return;
-    e.preventDefault();
-    tell({ type: "magnet", url: a.href }).then((reply) => {
-      if (reply && reply.taken) return;
-      try {
-        a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      } catch {
-        a.click();
+    if (MODIFIERS.some((m) => e[m])) return;
+    if (takesMagnets) {
+      const mag = magnetOf(e);
+      if (mag) {
+        e.preventDefault();
+        tell({ type: "magnet", url: mag.href }).then((reply) => {
+          if (reply && reply.taken) return;
+          try {
+            mag.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+          } catch {
+            mag.click();
+          }
+        });
+        return;
       }
-    });
+    }
+    // Chromium: proactively hold plain clicks on direct file links before the browser spawns a
+    // blank tab or waits for response headers; falls back cleanly if MDM declines.
+    if (CHROMIUM && !paused && !disconnected && patterns.length) {
+      const a = linkOf(e);
+      if (a && !siteExcluded(a.href)) {
+        const dl = a.getAttribute("download");
+        if (dl || !isWebViewer(a.href)) {
+          const type = typeOf(a);
+          if (
+            type &&
+            !(noTorrents && /^torrent$/i.test(type)) &&
+            (takesOpened || dl || !OPENED_TYPES.has(type.toUpperCase())) &&
+            patterns.some((p) => p.test(type))
+          ) {
+            hold(e, a);
+          }
+        }
+      }
+    }
   };
 
   const note = (e) => {
